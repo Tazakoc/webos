@@ -24,6 +24,8 @@
 #include "core/video.h"
 #include "platform/plat.h"
 #include "platform/webos/ssreq.h"
+#include "core/net.h"
+#include <ctype.h>
 #include <SDL2/SDL.h>
 #include <math.h>
 #include <dlfcn.h>
@@ -65,6 +67,7 @@ static struct {
   int bindWanted, died, diedBehind;
 } S;
 static char url[8192];
+static int urlHls; static unsigned probeGen; static int probeDone, probeRes; /* (an address that names no type: load_new) */
 static struct { int on; char base[4096]; double off, dur; } timed; /* video_load_timed: seeks are loads, times offset */
 /* the requested plane, in layout units; the crop pair (-1 = none) */
 static int winX, winY, winW = 1920, winH = 1080; static int cropSX = -1, cropSY, cropSW, cropSH, cropDX, cropDY, cropDW, cropDH; static int noCrop;
@@ -373,7 +376,7 @@ static void stop_session(void) {
   seekTarget = -1; seekRefusedTries = 0; seekRetryAt = 0; seekWait = 0; hold = 0; lastCT = -1;
   if (mid[0]) { char b[128]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call("unload", b, NULL, NULL); }
 }
-void video_unload(void) { resume.on = 0; resume.pause = 0; S.diedBehind = 0; timed.on = 0; url[0] = 0; stop_session(); }
+void video_unload(void) { pthread_mutex_lock(&mu); probeGen++; probeDone = 0; pthread_mutex_unlock(&mu); resume.on = 0; resume.pause = 0; S.diedBehind = 0; timed.on = 0; url[0] = 0; stop_session(); }
 /* an HLS playlist's address: .m3u8 / .m3u at the end of its path, or .m3u8 anywhere in it (as the player tells HLS);
    our own converted streams (127.0.0.1 /h/) stay as they are */
 static int hls_address(const char *u) {
@@ -381,13 +384,54 @@ static int hls_address(const char *u) {
   const char *q = strpbrk(u, "?#"); size_t n = q ? (size_t)(q - u) : strlen(u);
   return (n > 5 && !strncasecmp(u + n - 5, ".m3u8", 5)) || (n > 4 && !strncasecmp(u + n - 4, ".m3u", 4)) || strstr(u, ".m3u8") != NULL;
 }
+/* an address that names no type (an addon's /link/<id> that redirects to an HLS playlist, Greflix): the TV left to guess
+   never completed a live one's load, so the server is asked first, off the drawing thread (its redirects followed, its
+   Content-Type, else a playlist's first line), and the load waits for the answer in video_pump. urlHls: what it said for
+   url; probeGen: the load it is for (a newer load or an unload drops an older answer); declared beside url */
+static const char *const FILE_EXTS = " m3u8 m3u mpd mkv mp4 m4v mov webm avi ts m2ts mts mpg mpeg wmv flv 3gp mp3 aac m4a flac ogg opus wav ac3 eac3 ";
+/* the local torrent server's addresses are never asked (only the proxy's /s/ ones, which carry the addon's name): a
+   remote streaming server's are, and wait for their first bytes (at most the 5 s stall) before the load */
+static int wants_probe(const char *u) {
+  if (strncasecmp(u, "http://", 7) && strncasecmp(u, "https://", 8)) return 0;
+  if (hls_address(u)) return 0;
+  const char *h = strstr(u, "://") + 3, *p = h + strcspn(h, "/?#"); if (*p != '/') return 1;
+  if ((!strncmp(h, "127.0.0.1", 9) || !strncasecmp(h, "localhost", 9)) && strncmp(p, "/s/", 3)) return 0;
+  size_t n = strcspn(p, "?#"); const char *seg = p + n; while (seg > p && seg[-1] != '/') seg--;
+  const char *dot = NULL; for (const char *c = seg; c < p + n; c++) if (*c == '.') dot = c;
+  if (!dot || p + n - dot - 1 > 8) return 1;
+  char ext[16]; snprintf(ext, sizeof ext, " %.*s ", (int)(p + n - dot - 1), dot + 1); for (char *c = ext; *c; c++) *c = (char)tolower((unsigned char)*c);
+  return strstr(FILE_EXTS, ext) == NULL;
+}
+typedef struct { unsigned gen; int ct; size_t n; unsigned char b[16]; char url[8192]; } Probe;
+static void probe_hdr(const char *line, void *ud) { Probe *q = ud;
+  if (!strncmp(line, "HTTP/", 5)) q->ct = 0; /* (a new hop: its own type) */
+  else if (!strncasecmp(line, "content-type:", 13) && strcasestr(line, "mpegurl")) q->ct = 1; }
+static int probe_body(const unsigned char *p, size_t n, void *ud) { Probe *q = ud; if (!p) return 1;
+  size_t k = n < sizeof q->b - q->n ? n : sizeof q->b - q->n; memcpy(q->b + q->n, p, k); q->n += k; return q->n < 10; }
+static void *probe_run(void *ud) { Probe *q = ud;
+  net_pipe_sync(q->url, NULL, 0, probe_hdr, probe_body, q, 5);
+  size_t o = q->n >= 3 && q->b[0] == 0xEF && q->b[1] == 0xBB && q->b[2] == 0xBF ? 3 : 0;
+  int hls = q->ct || (q->n >= o + 7 && !memcmp(q->b + o, "#EXTM3U", 7));
+  pthread_mutex_lock(&mu); if (q->gen == probeGen) { probeRes = hls; probeDone = 1; } pthread_mutex_unlock(&mu);
+  fprintf(stderr, "[video] the address names no type: the server says %s\n", hls ? "an HLS playlist" : "not a playlist (loaded as a file)");
+  free(q); return NULL; }
+/* a new address: asked first when it names no type, else loaded at once */
+static void load_new(void) {
+  pthread_mutex_lock(&mu); unsigned g = ++probeGen; probeDone = 0; pthread_mutex_unlock(&mu); urlHls = 0;
+  if (acbOs || !wants_probe(url)) { start_load(); return; } /* (webOS 3/4 never get the HLS name: nothing to ask for) */
+  Probe *q = calloc(1, sizeof *q); pthread_t t;
+  if (!q) { start_load(); return; }
+  q->gen = g; snprintf(q->url, sizeof q->url, "%s", url);
+  if (pthread_create(&t, NULL, probe_run, q)) { free(q); start_load(); return; }
+  pthread_detach(t); stop_session(); pthread_mutex_lock(&mu); S.st = VID_LOADING; pthread_mutex_unlock(&mu); /* (loading meanwhile: the player's wait) */
+}
 static void start_load(void) {
   if (!ready && !video_init(NULL)) { pthread_mutex_lock(&mu); S.st = VID_ERROR; S.error = 1; snprintf(S.err, sizeof S.err, "no media service"); pthread_mutex_unlock(&mu); return; }
   stop_session(); txtPending = -2; pthread_mutex_lock(&mu); S.st = VID_LOADING; S.curTxt = -1; if (timed.on) { S.pos = timed.off; S.dur = timed.dur; } pthread_mutex_unlock(&mu); unsigned mine = session;
   pthread_mutex_lock(&planeMu); cropSX = -1; noCrop = 0; pthread_mutex_unlock(&planeMu);
   char payload[8192 + 512]; const char *win = expWin[0] ? expWin : "window_id_dummy";
   static int forceType = -1; if (forceType < 0) forceType = getenv("SB_HLS_TYPE") != NULL; /* development: the HLS name on webOS 3/4 too (an HLS film failed there at once with 601) */
-  const char *tr = (!acbOs || forceType) && hls_address(url) ? "\"mediaTransportType\":\"HLS\"," : ""; /* (#81: beside "option", where LG's mediaOption puts it; inside it, the TV never read it) webOS 5+: an HLS playlist named as one, as the TV's web engine does (left
+  const char *tr = (!acbOs || forceType) && (hls_address(url) || urlHls) ? "\"mediaTransportType\":\"HLS\"," : ""; /* (#81: beside "option", where LG's mediaOption puts it; inside it, the TV never read it) webOS 5+: an HLS playlist named as one, as the TV's web engine does (left
      to guess, a live one buffers and never completes its load); webOS 3/4 load as before */
   char uj[8192]; size_t uo = 0; /* the address as a JSON string: a quote, backslash or control character in it (a debrid link's raw file name) made the payload invalid and the load failed */
   const char *c = url; for (; *c && uo + 7 < sizeof uj; c++) { unsigned char ch = (unsigned char)*c;
@@ -405,9 +449,9 @@ void video_set_live(int on) { liveSrc = on; }
 void video_live_rejoin(void) { resume.pause = 0;
   if (!url[0]) return; pthread_mutex_lock(&mu); int aud = S.curAud, txt = S.curTxt; S.pausedByUs = 0; pthread_mutex_unlock(&mu);
   fprintf(stderr, "[video] a live broadcast played again after a pause: joined where it is now\n"); resume.on = 1; resume.at = 0; resume.aud = aud; resume.txt = txt; start_load(); }
-void video_load(const char *u) { liveSrc = 0; resume.on = 0; resume.pause = 0; timed.on = 0; snprintf(url, sizeof url, "%s", u ? u : ""); start_load(); }
+void video_load(const char *u) { liveSrc = 0; resume.on = 0; resume.pause = 0; timed.on = 0; snprintf(url, sizeof url, "%s", u ? u : ""); load_new(); }
 void video_load_timed(const char *base, double durSec) { resume.pause = 0;
-  resume.on = 0; timed.on = 1; timed.off = 0; timed.dur = durSec; snprintf(timed.base, sizeof timed.base, "%s", base); snprintf(url, sizeof url, "%s?t=0", base); start_load();
+  resume.on = 0; timed.on = 1; timed.off = 0; timed.dur = durSec; snprintf(timed.base, sizeof timed.base, "%s", base); snprintf(url, sizeof url, "%s?t=0", base); load_new();
 }
 static void simple(const char *method) { char mid[64]; pthread_mutex_lock(&mu); snprintf(mid, sizeof mid, "%s", S.mediaId); pthread_mutex_unlock(&mu); if (!mid[0]) return; char b[160]; snprintf(b, sizeof b, "{\"mediaId\":\"%s\"}", mid); call(method, b, NULL, NULL); }
 void video_play(void) { resume.pause = 0; pthread_mutex_lock(&mu); S.pausedByUs = 0; if (S.st == VID_PAUSED) { S.st = VID_PLAYING; S.pos = pos_now(); posAt = SDL_GetTicks() / 1000.0; S.playing = 1; } pthread_mutex_unlock(&mu); simple("play"); }
@@ -492,6 +536,7 @@ int video_set_crop(int sx, int sy, int sw, int sh, float dx, float dy, float dw,
   return !noCrop;
 }
 void video_pump(void) {
+  { pthread_mutex_lock(&mu); int pd = probeDone, pr = probeRes; probeDone = 0; pthread_mutex_unlock(&mu); if (pd) { urlHls = pr; start_load(); } } /* (an address's type came: its load) */
   if (ssRefused == 1) { ssRefused = 2; char b[160]; snprintf(b, sizeof b, "{\"subscribe\":true,\"clientName\":\"%s\"}", SB_APP_ID);
     fprintf(stderr, "[video] screen saver requests through the app's luna handle: %s\n", plat_luna_subscribe_app(SS_REGISTER, b, on_screensaver_app, NULL) ? "asked" : "not possible"); }
   int bind = 0, again = 0, died = 0; double pos = 0; int aud = 0, txt = -1, loaded = 0;
