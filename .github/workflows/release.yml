@@ -1,0 +1,142 @@
+name: Release webOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Fix version (e.g. 1.2.17)
+        required: true
+        type: string
+      notes:
+        description: Release notes
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'Tazakoc/webos'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VER: ${{ inputs.version }}
+      APPID: tv.stremioorigin.app.fix
+      TITLE: Stremio Origin Fix
+    steps:
+      - name: Check release inputs and tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_TRAKT: ${{ secrets.TRAKT_CLIENT_ID != '' }}
+          HAS_TMDB: ${{ secrets.TMDB_API_KEY != '' }}
+        run: |
+          [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Use a version like 1.2.17"; exit 1; }
+          [[ $HAS_TRAKT == true ]] || { echo "::error::Missing TRAKT_CLIENT_ID"; exit 1; }
+          [[ $HAS_TMDB == true ]] || { echo "::error::Missing TMDB_API_KEY"; exit 1; }
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VER" --jq '.[].ref')
+          if grep -Fxq "refs/tags/v$VER" <<< "$refs"; then
+            echo "::error::Tag v$VER already exists"
+            exit 1
+          fi
+          echo "ORIGIN_BUILD=$RUNNER_TEMP/origin-build" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the upstream IPK and unpack only the engine and DTS libraries
+        run: |
+          # The checkout records the upstream base. package.sh reads the fork version below.
+          up=$(jq -er '.version' pkg/appinfo.json)
+          [[ $up =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid appinfo version"; exit 1; }
+          echo "UP=$up" >> "$GITHUB_ENV"
+          mkdir -p "$ORIGIN_BUILD" build/webos
+          ipk="tv.stremioorigin.app_${up}_arm.ipk"
+          url="https://github.com/stremio-origin/webos/releases/download/v$up/$ipk"
+          curl -fsSL "$url" -o "$ORIGIN_BUILD/$ipk"
+          curl -fsSL "$url.sha256" -o "$ORIGIN_BUILD/$ipk.sha256"
+          want=$(awk '{print $1}' "$ORIGIN_BUILD/$ipk.sha256")
+          got=$(sha256sum "$ORIGIN_BUILD/$ipk" | awk '{print $1}')
+          [[ $want == "$got" ]] || { echo "::error::Upstream IPK checksum mismatch"; exit 1; }
+
+          data=$(ar t "$ORIGIN_BUILD/$ipk" | grep -Ex 'data\.tar(\.(gz|xz|bz2|zst))?')
+          ar p "$ORIGIN_BUILD/$ipk" "$data" > "$ORIGIN_BUILD/data.tar"
+          for lib in libsbengine.so libsbdts.so; do
+            tar -xOf "$ORIGIN_BUILD/data.tar" --wildcards "*/$lib" > "build/webos/$lib"
+            test -s "build/webos/$lib"
+          done
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/origin-build/downloads
+          key: webos-x64-zig-0.17.0-node-22.11.0-cli-3.2.6-sdk-2026.08
+
+      - name: Install Zig, the webOS sysroot and ares-package
+        run: |
+          mkdir -p "$ORIGIN_BUILD"/{downloads,sdk}
+          cd "$ORIGIN_BUILD/downloads"
+          fetch() {
+            local file=${1##*/}
+            [[ -f $file ]] || curl -fsSL "$1" -o "$file"
+            printf '%s  %s\n' "$2" "$file" | sha256sum -c -
+          }
+          fetch https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz \
+            1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+          fetch https://github.com/openlgtv/buildroot-nc4/releases/download/2026.08-webos/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz \
+            2230a6351e5cce6fcb9d4fdcb4697335f223995401ef969c81744aaeb14c5344
+          fetch https://nodejs.org/dist/v22.11.0/node-v22.11.0-linux-x64.tar.xz \
+            83bf07dd343002a26211cf1fcd46a9d9534219aad42ee02847816940bf610a72
+          tar -xJf zig-x86_64-linux-0.17.0.tar.xz -C "$ORIGIN_BUILD"
+          echo "ZIG=$ORIGIN_BUILD/zig-x86_64-linux-0.17.0/zig" >> "$GITHUB_ENV"
+          sdk=arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot
+          tar -xzf arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz -C "$ORIGIN_BUILD/sdk" "$sdk"
+          echo "SDK=$ORIGIN_BUILD/sdk/$sdk" >> "$GITHUB_ENV"
+
+          node="$ORIGIN_BUILD/node-v22.11.0-linux-x64"
+          tar -xJf node-v22.11.0-linux-x64.tar.xz -C "$ORIGIN_BUILD"
+          export PATH="$node/bin:$PATH"
+          echo "$node/bin" >> "$GITHUB_PATH"
+          [[ -f cli-3.2.6.tgz ]] || curl -fsSL https://registry.npmjs.org/@webos-tools/cli/-/cli-3.2.6.tgz -o cli-3.2.6.tgz
+          echo '564095f280727207745134f79fcc4e0942a3cc815a24ce4ccc95abf41aa61dfa6551e9ad32c4c1c7ed4634ecb18a8e8acb59a3fe2caa014c7855c532da742edd  cli-3.2.6.tgz' | sha512sum -c -
+          npm install --global --prefix "$node" --no-audit --no-fund ./cli-3.2.6.tgz
+
+      - name: Prepare build settings
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          CRASH_URL: ${{ secrets.CRASH_URL }}
+        run: |
+          umask 077
+          for key in TRAKT_CLIENT_ID TMDB_API_KEY CRASH_URL; do
+            value=${!key}
+            [[ -n $value ]] || continue
+            [[ $value != *$'\n'* && $value != *$'\r'* ]] || { echo "::error::$key must be one line" >&2; exit 1; }
+            printf '%s=%s\n' "$key" "$value"
+          done > "$ORIGIN_BUILD/keys.env"
+
+      - name: Build the Fix IPK
+        run: |
+          jq --arg version "$VER" '.version = $version' pkg/appinfo.json > "$ORIGIN_BUILD/appinfo.json"
+          cp "$ORIGIN_BUILD/appinfo.json" pkg/appinfo.json
+          # build.sh prints the relay URL. Keep that line out of the log.
+          tools/package.sh 2>&1 | sed '/^== crash reports:/d'
+          cd dist
+          file="${APPID}_${VER}_arm.ipk"
+          test -s "$file"
+          sha256sum "$file" > "$file.sha256"
+          echo "ASSET=$file" >> "$GITHUB_ENV"
+
+      - name: Publish to this fork
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          # Creating the ref atomically also rejects a tag created during the build.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f "ref=refs/tags/v$VER" -f "sha=$GITHUB_SHA"
+          gh release create "v$VER" "dist/$ASSET" "dist/$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --target "$GITHUB_SHA" \
+            --title "Stremio Origin Fix $VER" --notes "${NOTES:-Based on Stremio Origin $UP.}"
